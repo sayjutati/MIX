@@ -1,6 +1,17 @@
 import { useEffect, useRef } from "react";
 import WaveSurfer from "wavesurfer.js";
-import { ChevronDown, ChevronUp, Copy, Trash2, Volume2, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  Copy,
+  HeadphoneOff,
+  Headphones,
+  Lock,
+  Trash2,
+  Volume2,
+  X,
+} from "lucide-react";
 import { decodeAudioUrl } from "../audio/decode";
 import { audioEngine } from "../audio/engine";
 import { clipEffectiveOffset, MELODY_VOICES, type Clip, type MelodyVoiceId, type Track } from "../types";
@@ -207,6 +218,9 @@ function ClipView({
 type Props = {
   track: Track;
   isSelected: boolean;
+  isRecTarget: boolean;
+  /** 録音準備〜録音中。クリップ編集・並べ替え・削除をロックする */
+  recLock: boolean;
   hasSolo: boolean;
   globalTime: number;
   pxPerSec: number;
@@ -229,6 +243,8 @@ type Props = {
 export function TrackItem({
   track,
   isSelected,
+  isRecTarget,
+  recLock,
   hasSolo,
   globalTime,
   pxPerSec,
@@ -249,10 +265,13 @@ export function TrackItem({
 }: Props) {
   const trackRef = useRef(track);
   const hasSoloRef = useRef(hasSolo);
+  const recLockRef = useRef(recLock);
   trackRef.current = track;
   hasSoloRef.current = hasSolo;
+  recLockRef.current = recLock;
 
-  const effectiveMute = track.isMuted || (hasSolo && !track.isSolo);
+  const recMuted = recLock && !!track.muteWhileRec;
+  const effectiveMute = track.isMuted || (hasSolo && !track.isSolo) || recMuted;
 
   // ランタイム登録（FX チェーン保持）。
   // register/unregister を同一エフェクトで対にし、StrictMode の二重マウントでも
@@ -262,7 +281,11 @@ export function TrackItem({
     getTrack: () => trackRef.current,
     isAudible: () => {
       const t = trackRef.current;
-      return !t.isMuted && !(hasSoloRef.current && !t.isSolo);
+      return (
+        !t.isMuted &&
+        !(hasSoloRef.current && !t.isSolo) &&
+        !(recLockRef.current && t.muteWhileRec)
+      );
     },
   });
 
@@ -296,11 +319,14 @@ export function TrackItem({
     audioEngine.setTrackVolume(track.id, effectiveMute ? 0 : track.volume);
   }, [track.id, track.volume, effectiveMute]);
 
-  const canDeleteClip = track.clips.length > 1;
+  // ボーカルは空のトラックとして残せるので最後の1本も消せる
+  const canDeleteClip = !recLock && (track.kind !== "bgm" || track.clips.length > 1);
 
   return (
     <div
-      className={`track-row ${isSelected ? "track-row--selected" : ""}`}
+      className={`track-row ${isSelected ? "track-row--selected" : ""} ${
+        recLock ? "track-row--locked" : ""
+      } ${recLock && isRecTarget ? "track-row--recording" : ""}`}
       style={{ boxShadow: isSelected ? `inset 4px 0 0 ${track.color}` : undefined }}
     >
       <div className="track-row__header" onClick={() => onSelect(track.id)}>
@@ -312,6 +338,7 @@ export function TrackItem({
               onChange={(e) => onUpdate(track.id, "color", e.target.value)}
               className="tooltip track-row__color"
               data-tooltip="色を変更"
+              disabled={recLock}
               onClick={(e) => e.stopPropagation()}
             />
             <input
@@ -320,17 +347,22 @@ export function TrackItem({
               onChange={(e) => onUpdate(track.id, "name", e.target.value)}
               className="track-row__name-input"
               onClick={(e) => e.stopPropagation()}
+              disabled={recLock}
             />
-            <span className={`track-row__badge ${track.kind === "bgm" ? "track-row__badge--bgm" : ""}`}>
-              {track.kind === "bgm" ? "BGM" : "REC"}
-            </span>
+            {track.kind === "bgm" && <span className="track-row__badge track-row__badge--bgm">BGM</span>}
+            {recLock && isRecTarget && <span className="track-row__badge track-row__badge--armed">● REC</span>}
+            {recLock && !isRecTarget && (
+              <span className="track-row__lock tooltip" data-tooltip="録音中は編集できません（M・S・音量は操作可）">
+                <Lock size={11} />
+              </span>
+            )}
             {track.clips.length > 1 && (
               <span className="track-row__take-count tooltip" data-tooltip="このレーンのテイク数">
                 {track.clips.length}
               </span>
             )}
           </div>
-          <div className="track-row__actions">
+          <fieldset className="track-row__actions" disabled={recLock}>
             <button
               type="button"
               className="tooltip"
@@ -377,22 +409,49 @@ export function TrackItem({
             >
               <Trash2 size={14} />
             </button>
-          </div>
+          </fieldset>
         </div>
         <div className="track-row__controls" onClick={(e) => e.stopPropagation()}>
+          {track.kind !== "bgm" ? (
+            <button
+              type="button"
+              className={`track-btn track-btn--arm tooltip ${isRecTarget ? "is-on" : ""}`}
+              data-tooltip={isRecTarget ? "録音先（V キーでここに録音）" : "ここを録音先にする"}
+              disabled={recLock}
+              onClick={() => onSelect(track.id)}
+            >
+              <Circle size={10} fill="currentColor" />
+            </button>
+          ) : (
+            <span className="track-btn track-btn--spacer" aria-hidden />
+          )}
           <button
             type="button"
-            className={`track-btn ${track.isSolo ? "track-btn--solo" : ""}`}
+            className={`track-btn tooltip ${track.isMuted ? "track-btn--mute" : ""}`}
+            data-tooltip="ミュート"
+            onClick={() => onUpdate(track.id, "isMuted", !track.isMuted)}
+          >
+            M
+          </button>
+          <button
+            type="button"
+            className={`track-btn tooltip ${track.isSolo ? "track-btn--solo" : ""}`}
+            data-tooltip="ソロ（このトラックだけ鳴らす）"
             onClick={() => onUpdate(track.id, "isSolo", !track.isSolo)}
           >
             S
           </button>
           <button
             type="button"
-            className={`track-btn ${track.isMuted ? "track-btn--mute" : ""}`}
-            onClick={() => onUpdate(track.id, "isMuted", !track.isMuted)}
+            className={`track-btn track-btn--recmute tooltip ${track.muteWhileRec ? "is-on" : ""}`}
+            data-tooltip={
+              track.muteWhileRec
+                ? "録音中はこのトラックを鳴らさない（クリックで解除）"
+                : "録音中も鳴らす（クリックで録音中だけミュート）"
+            }
+            onClick={() => onUpdate(track.id, "muteWhileRec", !track.muteWhileRec)}
           >
-            M
+            {track.muteWhileRec ? <HeadphoneOff size={13} /> : <Headphones size={13} />}
           </button>
           <Volume2 size={16} color="#888" />
           <input
@@ -428,6 +487,15 @@ export function TrackItem({
         onContextMenu={(e) => onContextMenu(e, track.id)}
         onClick={() => onSelect(track.id)}
       >
+        {track.clips.length === 0 && (
+          <div className="track-row__empty">
+            {recLock && isRecTarget
+              ? "録音中…"
+              : isRecTarget
+                ? "V キーで録音すると、ここに声が入ります"
+                : "クリックして録音先に選ぶ"}
+          </div>
+        )}
         {track.clips.map((clip) => (
           <ClipView
             key={clip.id}

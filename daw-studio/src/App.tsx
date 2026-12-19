@@ -16,6 +16,7 @@ import {
   Repeat,
   Magnet,
   Timer,
+  Plus,
   Gauge,
   ZoomIn,
   ZoomOut,
@@ -106,6 +107,8 @@ function App() {
   const recordSessionRef = useRef(0);
   const recordOffsetRef = useRef(0);
   const recordTargetRef = useRef<number | null>(null);
+  /** 録音準備〜録音中。トラック編集のロックと「録音中ミュート」に使う */
+  const [recLock, setRecLock] = useState(false);
   const audioChunksRef = useRef<Blob[]>([]);
   const [monitorOn, setMonitorOn] = useState(false);
   const monitorOnRef = useRef(monitorOn);
@@ -137,6 +140,7 @@ function App() {
   const actionsRef = useRef<{
     isPlaying: boolean;
     isRecording: boolean;
+    recLock: boolean;
     selectedTrackId: number | null;
     play: () => Promise<void> | void;
     stop: () => void;
@@ -188,7 +192,6 @@ function App() {
   } | null>(null);
 
   const hasSolo = tracks.some((t) => t.isSolo);
-  const hasBgm = tracks.some((t) => t.kind === "bgm");
   const hasClips = tracks.some((t) => t.clips.length > 0);
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId);
   const playheadTrack = selectedTrack ?? tracks[0];
@@ -507,6 +510,10 @@ function App() {
       if (isTextEntry(e.target as HTMLElement)) return;
       const a = actionsRef.current;
       const mod = e.ctrlKey || e.metaKey;
+      if (a.recLock && (e.key === "Delete" || (mod && /^[zy]$/i.test(e.key)))) {
+        e.preventDefault();
+        return;
+      }
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
         e.shiftKey ? a.redo() : a.undo();
@@ -972,6 +979,24 @@ function App() {
     });
   };
 
+  const addVocalTrack = () => {
+    pushHistory();
+    setTracks((prev) => {
+      const t: Track = {
+        ...createTrack({
+          id: Date.now(),
+          url: "",
+          name: `ボーカル ${prev.filter((x) => x.kind !== "bgm").length + 1}`,
+          color: TRACK_COLORS[prev.length % TRACK_COLORS.length],
+          kind: "vocal",
+        }),
+        clips: [],
+      };
+      setSelectedTrackId(t.id);
+      return [...prev, t];
+    });
+  };
+
   const handleImportAudio = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.length) addTracksFromFiles(e.target.files, "bgm");
     e.target.value = ""; 
@@ -1082,6 +1107,7 @@ function App() {
   const abortRecordingStart = () => {
     recordSessionRef.current++;
     recordingBusyRef.current = false;
+    setRecLock(false);
     releaseRecordingResources();
   };
 
@@ -1089,6 +1115,12 @@ function App() {
     // 許可ダイアログ待ち・カウントイン中の再入を防ぐ（マイクストリームの二重取得）
     if (recordingBusyRef.current) return;
     recordingBusyRef.current = true;
+    // 選択中のボーカルトラックが録音先。未選択なら新しいボーカルトラックを作る
+    const target =
+      selectedTrack && selectedTrack.kind !== "bgm" ? selectedTrack.id : null;
+    recordTargetRef.current = target;
+    // カウントイン中から「録音中ミュート」を効かせるため、録音開始前にロックする
+    setRecLock(true);
     const session = ++recordSessionRef.current;
     const cancelled = () => session !== recordSessionRef.current;
     try {
@@ -1106,11 +1138,6 @@ function App() {
       mediaRecorderRef.current = recorder;
       const takeChunks: Blob[] = [];
       audioChunksRef.current = takeChunks;
-
-      // 選択中がボーカルレーンなら、そのレーンに重ねて録る
-      const target =
-        selectedTrack && selectedTrack.kind !== "bgm" ? selectedTrack.id : null;
-      recordTargetRef.current = target;
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) takeChunks.push(ev.data);
@@ -1195,13 +1222,15 @@ function App() {
         pushHistory();
         setTracks((prev) => {
           if (targetId != null && prev.some((t) => t.id === targetId)) {
+            const take = makeClip({ id: clipId, url, offset, duration });
+            // 同じ区間を録り直したときだけ前のテイクを外す。別の区間のクリップはそのまま鳴らす
             return prev.map((t) =>
               t.id === targetId
                 ? {
                     ...t,
                     clips: [
-                      ...t.clips.map((c) => ({ ...c, muted: true })),
-                      makeClip({ id: clipId, url, offset, duration }),
+                      ...t.clips.map((c) => (clipsOverlap(t, c, take) ? { ...c, muted: true } : c)),
+                      take,
                     ],
                   }
                 : t
@@ -1273,6 +1302,7 @@ function App() {
     if (!recorder || !isRecording || recorder.state === "inactive") return;
     recorder.requestData();
     recorder.stop();
+    setRecLock(false);
     setIsRecording(false);
     setIsPlayingGlobal(false);
   };
@@ -1516,6 +1546,7 @@ function App() {
   actionsRef.current = {
     isPlaying: isPlayingGlobal,
     isRecording,
+    recLock,
     selectedTrackId,
     play: playAll,
     stop: stopAll,
@@ -1533,7 +1564,7 @@ function App() {
   return (
     <FxHelpContext.Provider value={fxHelpOn}>
     <GlobalTooltip enabled={fxHelpOn} />
-    <div className="app" style={{ "--fx-h": `${fxPanelHeight}px` } as React.CSSProperties}>
+    <div className={`app ${recLock ? "app--rec-lock" : ""}`} style={{ "--fx-h": `${fxPanelHeight}px` } as React.CSSProperties}>
       <header className="toolbar">
         <div className="toolbar__left">
           <span className="toolbar__brand">MIX DAW</span>
@@ -1625,6 +1656,15 @@ function App() {
           <button
             type="button"
             className="btn btn--ghost tooltip"
+            data-tooltip="空のボーカルトラックを追加。選んだトラックに V キーで録音（メイン・コーラス・ハモリを別々に録れる）"
+            onClick={addVocalTrack}
+            disabled={recLock}
+          >
+            <Plus size={16} /> ボーカル
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost tooltip"
             data-tooltip="鼻歌やハミングをノート化して、ピアノ音のメロディトラックにする"
             onClick={() => setHumMelodyOpen(true)}
           >
@@ -1679,10 +1719,8 @@ function App() {
               className="transport__btn-rec tooltip"
               data-tooltip={`${
                 selectedTrack && selectedTrack.kind !== "bgm"
-                  ? `「${selectedTrack.name}」に重ねて録音`
-                  : hasBgm
-                  ? "BGM再生しながら新規レーンに録音"
-                  : "録音（BGM追加後はオケに合わせて重ね録り）"
+                  ? `「${selectedTrack.name}」に録音（他のトラックは流れたまま）`
+                  : "新しいボーカルトラックに録音（＋ボーカルで先に作っておくこともできます）"
               }（Vキーで操作可能）`}
               onClick={() => void startRecording()}
             >
@@ -1964,6 +2002,12 @@ function App() {
                 key={track.id}
                 track={track}
                 isSelected={selectedTrackId === track.id}
+                isRecTarget={
+                  recLock
+                    ? recordTargetRef.current === track.id
+                    : selectedTrackId === track.id && track.kind !== "bgm"
+                }
+                recLock={recLock}
                 hasSolo={hasSolo}
                 globalTime={globalTime}
                 pxPerSec={pxPerSec}
@@ -1971,7 +2015,9 @@ function App() {
                 index={idx}
                 total={tracks.length}
                 onMove={moveTrack}
-                onSelect={setSelectedTrackId}
+                onSelect={(id) => {
+                  if (!recLock) setSelectedTrackId(id);
+                }}
                 onDelete={deleteTrack}
                 onDuplicate={duplicateTrack}
                 onUpdate={updateTrack}
@@ -1988,7 +2034,7 @@ function App() {
             ))
           )}
 
-          {hasClips && (
+          {(hasClips || isRecording) && (
             <div
               className="playhead"
               style={{ left: `${playheadVisualX(globalTime, playheadTrack, pxPerSec)}px` }}

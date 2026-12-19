@@ -79,6 +79,8 @@ export interface Track {
   fadeOut: number;
   isSolo: boolean;
   isMuted: boolean;
+  /** 録音中だけこのトラックを鳴らさない（書き出し・通常再生には影響しない） */
+  muteWhileRec?: boolean;
   /** 再生タイミング微調整（ms）。+で遅らせ / −で早める。レーン共通 */
   nudgeMs: number;
   tremolo: number;
